@@ -2,6 +2,7 @@ import express from 'express';
 import jpeg from 'jpeg-js';
 import { makePalette, hexToLab, labDist } from './palette.js';
 import { NEWS } from './news.js';
+import { stillSignature, pickDistinct } from './stills.js';
 import pg from 'pg';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -77,6 +78,15 @@ await pool.query(`
   create table if not exists season_cache(
     film_id text references films(imdb_id) on delete cascade, season int not null, data text,
     fetched_at timestamptz default now(), primary key (film_id, season));`);
+
+// Профили участников: дата первой регистрации, время оценки, настройки профиля и список «Хочу посмотреть»
+await pool.query(`
+  alter table users add column if not exists created_at timestamptz default now();
+  alter table ratings add column if not exists rated_at timestamptz default now();
+  create table if not exists profiles(user_id text primary key, cfg text);
+  create table if not exists watchlist(
+    user_id text not null, film_id text references films(imdb_id) on delete cascade, added_at timestamptz default now(),
+    primary key (user_id, film_id));`);
 
 // Данные участника (имя и аватар из Discord) нужны, чтобы показывать, кто оценил фильм и кто написал комментарий
 const saveUser = (u, avatar) => pool.query(`
@@ -187,8 +197,9 @@ app.get('/api/films/:id', async (req, res) => {
   const clip = cm === 'custom' && okId(f.clip_video) ? { mode: cm, video: f.clip_video, cuts: parseJson(f.clip_cuts, []) }
     : cm === 'auto' && okId(f.trailer) ? { mode: cm, video: f.trailer, cuts: [] } : { mode: 'off' };
   const trailerAlt = /^https:\/\/(rutube\.ru|vk\.com|vkvideo\.ru|vk\.ru)\//.test(f.trailer_alt || '') ? f.trailer_alt : null;
+  const want = req.user ? !!(await pool.query('select 1 from watchlist where user_id = $1 and film_id = $2', [req.user.id, req.params.id])).rowCount : false;
   res.json({
-    raters, commentsCount, people, clip, trailerAlt, ...f, genres: parseJson(f.genres, []), backdrops: parseJson(f.backdrops, []),
+    raters, commentsCount, people, clip, trailerAlt, want, ...f, genres: parseJson(f.genres, []), backdrops: parseJson(f.backdrops, []),
     palette: Array.isArray(pal) && pal.length === 4 && pal.every(c => /^#[0-9a-f]{6}$/i.test(c)) ? pal : null,
     trailer: /^[\w-]{6,20}$/.test(f.trailer || '') ? f.trailer : null
   });
@@ -542,6 +553,87 @@ app.post('/api/films/:id/seasons/:n/episodes/:e/rate', needUser, async (req, res
   res.json({ srv: a.srv, count: a.n, mine: score });
 });
 
+// Пересобрать кадры одного фильма без повторов (для администратора)
+app.post('/api/films/:id/stills', needAdmin, async (req, res) => {
+  const f = (await pool.query('select media, tmdb_id from films where imdb_id = $1', [req.params.id])).rows[0];
+  if (!TMDB_KEY || !f || !f.tmdb_id) return res.status(400).json({ error: 'Для этого фильма нет данных TMDB' });
+  const d = await tmdbGet(`/${f.media === 'tv' ? 'tv' : 'movie'}/${f.tmdb_id}/images`, { include_image_language: 'en,null' });
+  const bk = d.backdrops || [], clean = bk.filter(b => !b.iso_639_1);
+  const list = await pickStills((clean.length >= 4 ? clean : bk).slice(0, 16).map(b => b.file_path));
+  await pool.query('update films set backdrops = $2::text where imdb_id = $1', [req.params.id, JSON.stringify(list)]);
+  res.json({ ok: true, count: list.length });
+});
+
+// --- профили участников ---
+const PF_BLOCKS = ['about', 'favs', 'dist', 'taste', 'hot', 'badges', 'feed', 'ratings', 'lists'];
+const PF_DEF = { film: null, style: 'frame', dim: 0.6, blur: 0, accent: '#7983f5', layout: 'flow', order: PF_BLOCKS, off: ['hot', 'badges', 'feed'], bio: '', favs: [], hidden: false };
+const okFilm = x => typeof x === 'string' && /^tt\d{7,10}$/.test(x);
+function cleanCfg(b) {
+  const o = { ...PF_DEF }, n = (v, lo, hi, d) => (Number.isFinite(+v) ? Math.min(hi, Math.max(lo, +v)) : d);
+  if (okFilm(b?.film)) o.film = b.film;
+  if (['frame', 'poster', 'gradient'].includes(b?.style)) o.style = b.style;
+  o.dim = n(b?.dim, 0, 1, o.dim); o.blur = Math.round(n(b?.blur, 0, 24, o.blur));
+  if (/^#[0-9a-f]{6}$/i.test(b?.accent || '')) o.accent = b.accent;
+  if (['flow', 'canvas'].includes(b?.layout)) o.layout = b.layout;
+  if (Array.isArray(b?.order)) { const ord = [...new Set(b.order.filter(k => PF_BLOCKS.includes(k)))]; o.order = [...ord, ...PF_BLOCKS.filter(k => !ord.includes(k))]; }
+  if (Array.isArray(b?.off)) o.off = [...new Set(b.off.filter(k => PF_BLOCKS.includes(k)))];
+  o.bio = String(b?.bio || '').slice(0, 240);
+  if (Array.isArray(b?.favs)) o.favs = [...new Set(b.favs.filter(okFilm))].slice(0, 4);
+  o.hidden = !!b?.hidden;
+  return o;
+}
+app.get('/api/users/:id', needUser, async (req, res) => {
+  const id = req.params.id;
+  if (!/^\d{5,25}$/.test(id)) return res.status(400).json({ error: 'Неверный запрос' });
+  const u = (await pool.query('select id, name, avatar, created_at from users where id = $1', [id])).rows[0];
+  if (!u) return res.status(404).json({ error: 'Такого участника на сайте нет' });
+  const cfg = { ...PF_DEF, ...parseJson((await pool.query('select cfg from profiles where user_id = $1', [id])).rows[0]?.cfg, {}) };
+  const me = req.user.id === id, locked = !!cfg.hidden && !me;
+  const out = { id, name: u.name || 'Участник', avatar: u.avatar, since: u.created_at, me, locked, cfg };
+  let best = cfg.film;
+  if (!locked) {
+    out.ratings = (await pool.query('select film_id id, score s from ratings where user_id = $1', [id])).rows;
+    out.comments = (await pool.query('select count(*)::int n from comments where user_id = $1', [id])).rows[0].n;
+    out.feed = (await pool.query(`select * from (
+        select 'rate' as t, film_id as f, score::text as x, rated_at as ts from ratings where user_id = $1
+        union all select 'comment', film_id, left(text, 140), created_at from comments where user_id = $1) z order by ts desc limit 8`, [id])).rows;
+    out.want = (await pool.query('select film_id from watchlist where user_id = $1 order by added_at desc', [id])).rows.map(r => r.film_id);
+    if (!best) best = (await pool.query(`select r.film_id from ratings r join films f on f.imdb_id = r.film_id
+      where r.user_id = $1 order by r.score desc, f.imdb_rating desc nulls last limit 1`, [id])).rows[0]?.film_id;
+  }
+  out.coverFilm = best || null;
+  out.coverStills = best ? parseJson((await pool.query('select backdrops from films where imdb_id = $1', [best])).rows[0]?.backdrops, []) : [];
+  res.json(out);
+});
+app.put('/api/profile', needUser, async (req, res) => {
+  const cfg = cleanCfg(req.body);
+  await saveUser(req.user, null);
+  await pool.query(`insert into profiles(user_id, cfg) values ($1, $2::text) on conflict (user_id) do update set cfg = excluded.cfg`, [req.user.id, JSON.stringify(cfg)]);
+  res.json({ ok: true, cfg });
+});
+app.post('/api/watchlist', needUser, async (req, res) => {
+  const filmId = req.body?.filmId;
+  if (!okFilm(filmId)) return res.status(400).json({ error: 'Неверный запрос' });
+  await saveUser(req.user, null);
+  if (req.body?.on === false) await pool.query('delete from watchlist where user_id = $1 and film_id = $2', [req.user.id, filmId]);
+  else await pool.query(`insert into watchlist(user_id, film_id) select $1::text, $2::text where exists (select 1 from films where imdb_id = $2::text) on conflict do nothing`, [req.user.id, filmId]);
+  res.json({ ok: true });
+});
+app.get('/api/members', needUser, async (req, res) => {
+  const { rows } = await pool.query(`
+    select u.id, u.name, u.avatar, p.cfg,
+      (select count(*)::int from ratings r where r.user_id = u.id) n,
+      (select avg(score)::float from ratings r where r.user_id = u.id) mean,
+      (select count(*)::int from comments c where c.user_id = u.id) comments
+    from users u left join profiles p on p.user_id = u.id
+    where exists (select 1 from ratings r where r.user_id = u.id) or exists (select 1 from comments c where c.user_id = u.id)
+    order by n desc, u.name`);
+  res.json(rows.map(r => {
+    const hidden = !!parseJson(r.cfg, {}).hidden && r.id !== req.user.id;
+    return { id: r.id, name: r.name || 'Участник', avatar: r.avatar, hidden, n: hidden ? null : r.n, mean: hidden ? null : r.mean, comments: hidden ? null : r.comments };
+  }));
+});
+
 app.post('/api/rate', needUser, async (req, res) => {
   const { filmId, score } = req.body || {};
   if (typeof filmId !== 'string') return res.status(400).json({ error: 'Неверный запрос' });
@@ -554,7 +646,7 @@ app.post('/api/rate', needUser, async (req, res) => {
   const r = await pool.query(`
     insert into ratings(film_id, user_id, score)
     select $1::text, $2::text, $3::int where exists (select 1 from films where imdb_id = $1::text)
-    on conflict (film_id, user_id) do update set score = excluded.score`, [filmId, req.user.id, score]);
+    on conflict (film_id, user_id) do update set score = excluded.score, rated_at = now()`, [filmId, req.user.id, score]);
   if (!r.rowCount) return res.status(404).json({ error: 'Фильм не найден' });
   res.json({ ok: true });
 });
@@ -621,7 +713,7 @@ async function fetchTmdb(id) {
         directors: directors.slice(0, 3).map(c => ({ id: c.id, name: c.name, photo: okPath(c.profile_path) })),
         cast: (x.credits?.cast || []).slice(0, 10).map(c => ({ id: c.id, name: c.name, character: c.character || null, photo: okPath(c.profile_path) }))
       },
-      backdrops: (clean.length >= 4 ? clean : bk).slice(0, 8).map(b => b.file_path)
+      backdrops: await pickStills((clean.length >= 4 ? clean : bk).slice(0, 16).map(b => b.file_path))
     };
   } catch (e) { ruError = 'Не удалось связаться с TMDB: ' + e.message; return null; }
 }
@@ -636,6 +728,19 @@ async function paletteFrom(url) {
   } catch { return null; }
 }
 
+// Кадры из фильма без повторов: TMDB часто отдаёт один кадр несколько раз с разным увеличением
+async function pickStills(paths) {
+  const ok = [...new Set(paths.filter(x => okPath(x)))];
+  if (ok.length <= 3) return ok;
+  const sigs = await Promise.all(ok.map(async x => {
+    try {
+      const r = await fetch(`https://image.tmdb.org/t/p/w300${x}`);
+      if (!r.ok) return null;
+      return stillSignature(jpeg.decode(Buffer.from(await r.arrayBuffer()), { useTArray: true, maxMemoryUsageInMB: 64 }));
+    } catch { return null; }
+  }));
+  return pickDistinct(sigs, 8).map(i => ok[i]);
+}
 async function loadFilm(id) {
   let f = await fetchOmdb(id);
   const tm = await fetchTmdb(id);
@@ -719,7 +824,7 @@ app.delete('/api/films/:id', needAdmin, async (req, res) => {
 });
 
 const PUB = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
-app.get(['/film/:id', '/person/:id', '/movies', '/series', '/tv', '/cartoons', '/cartoon-series', '/anime', '/chzl'], (req, res) => res.sendFile(path.join(PUB, 'index.html')));
+app.get(['/film/:id', '/person/:id', '/movies', '/series', '/tv', '/cartoons', '/cartoon-series', '/anime', '/chzl', '/user/:id', '/members'], (req, res) => res.sendFile(path.join(PUB, 'index.html')));
 app.use(express.static(PUB));
 app.use((err, req, res, next) => { console.error(err); res.status(500).json({ error: 'Ошибка сервера' }); });
 app.listen(E.PORT || 3000, () => console.log('Сайт запущен: ' + BASE));
