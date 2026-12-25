@@ -159,7 +159,8 @@ app.get('/auth/logout', (req, res) => { setCookie(res, 's', '', 0); res.redirect
 
 app.get('/api/me', async (req, res) => {
   if (req.user) await saveUser(req.user, null);
-  res.json(req.user ? { id: req.user.id, name: req.user.name, admin: ADMINS.includes(req.user.id) } : null);
+  const av = req.user ? (await pool.query('select avatar from users where id = $1', [req.user.id])).rows[0]?.avatar || null : null;
+  res.json(req.user ? { id: req.user.id, name: req.user.name, admin: ADMINS.includes(req.user.id), avatar: av } : null);
 });
 
 // --- фильмы и оценки ---

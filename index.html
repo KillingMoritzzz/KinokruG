@@ -268,7 +268,7 @@ body.list .wrap{padding-top:84px}
 .rrow .sc small{color:var(--muted)}
 .fp-kind{text-decoration:none;background:var(--accent);color:#111!important;font-weight:600;border-color:var(--accent)!important}
 .fp-kind-edit{margin-top:14px}
-@media (max-width:700px){#topbar #topName{display:none}}
+@media (max-width:700px){#topbar .mechip span:last-child{display:none}}
 #filmbg2{position:fixed;inset:0;z-index:0;pointer-events:none;opacity:calc(var(--p,0) * .9);background:radial-gradient(1100px 760px at 8% 12%,var(--c2),transparent 72%),radial-gradient(1000px 700px at 92% 22%,color-mix(in srgb,var(--c3) 42%,transparent),transparent 70%)}
 #clipband{position:absolute;left:0;right:0;top:0;height:100vh;z-index:1;pointer-events:none;overflow:hidden;mix-blend-mode:screen;opacity:calc(.9 * (1 - var(--p,0)));-webkit-mask-image:linear-gradient(#000 52%,transparent);mask-image:linear-gradient(#000 52%,transparent)}
 #clipfade{position:absolute;inset:0;opacity:0;transition:opacity 1.4s ease}
@@ -360,7 +360,6 @@ body.list .wrap{padding-top:84px}
 .ss-pop{padding:0 0 10px 40px}
 @media (max-width:620px){.ss-m{display:none}.ss-s summary{flex-wrap:wrap}}
 body.profile #wall,body.profile .wrap{display:none}
-#topName{cursor:pointer;text-decoration:underline dotted}
 #prof{display:none;position:relative;min-height:100vh;background:#0b0b0f;color:#eceef8;overflow-x:hidden;--pfa:#7983f5;--dim:.6;--blur:0px;--sy:0}
 body.profile #prof{display:block}
 #prof button,#prof select,#prof textarea{font:inherit;color:inherit}
@@ -458,6 +457,15 @@ body.profile #prof{display:block}
 .pf-bl{display:flex;align-items:center;gap:8px;padding:6px 0;border-top:1px solid rgba(255,255,255,.13);font-size:14px}
 .pf-bl span{flex:1}
 .pf-saved{margin-top:6px;font-size:12px;color:#9a9eb8}
+.mechip{display:inline-flex;align-items:center;gap:8px;color:inherit;text-decoration:none;padding:3px 12px 3px 3px;border-radius:999px;border:1px solid transparent;transition:background .2s,border-color .2s}
+.mechip:hover{background:rgba(255,255,255,.1);border-color:rgba(255,255,255,.25)}
+.mechip img,.mech-ph{width:28px;height:28px;border-radius:50%;object-fit:cover;flex:none}
+.mech-ph{display:flex;align-items:center;justify-content:center;background:var(--accent);color:#111;font-weight:700;font-size:14px}
+.fp-top{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.fp-top .mechip{color:#f3f1ec;background:rgba(0,0,0,.35);border-color:rgba(255,255,255,.18);backdrop-filter:blur(8px)}
+#snow{position:fixed;inset:0;width:100%;height:100%;z-index:1;pointer-events:none;display:none}
+#snowbtn{position:fixed;right:16px;bottom:16px;z-index:8;width:42px;height:42px;border-radius:50%;border:1px solid rgba(255,255,255,.2);background:rgba(15,16,20,.6);backdrop-filter:blur(10px);color:#fff;font-size:18px;cursor:pointer;opacity:.65;display:none;transition:opacity .2s,box-shadow .2s}
+#snowbtn.on{opacity:1;border-color:var(--accent);box-shadow:0 0 14px color-mix(in srgb,var(--accent) 55%,transparent)}
 </style>
 </head>
 <body>
@@ -477,6 +485,8 @@ body.profile #prof{display:block}
 <div id="lb"><button class="lb-x" id="lbX" aria-label="Закрыть">×</button><button class="lb-nav lb-prev" id="lbPrev" aria-label="Назад">‹</button><div id="lbStage"></div><button class="lb-nav lb-next" id="lbNext" aria-label="Вперёд">›</button><div class="lb-count" id="lbCount"></div></div>
 <nav id="island"></nav>
 <div id="news"><div class="news-in"><h2 id="newsTitle"></h2><ul id="newsList"></ul><button class="btn" id="newsOk">Понятно</button></div></div>
+<canvas id="snow"></canvas>
+<button id="snowbtn" title="Снег">❄</button>
 <div id="prof"></div>
 <div id="pfdrawer"></div>
 <div id="hero"><div class="hero-card">
@@ -529,7 +539,7 @@ function say(text) { for (const sel of ['#msg', '#heroMsg']) $(sel).replaceChild
 
 function renderWho() {
   $('#who').replaceChildren(me
-    ? h('span', {}, me.name)
+    ? meChip()
     : h('a', { class: 'btn', href: '/auth/login' }, 'Войти через Discord'),
     ...(me ? [h('a', { href: '/auth/logout' }, 'Выйти')] : []));
 }
@@ -741,10 +751,11 @@ function setView(v) {
     const asks = ['Что сегодня смотрим?', 'Какой фильм ищем?', 'Найдём, что оценить?', 'Готовы к новому кино?'];
     $('#hello').textContent = `${part}, ${me.name}`;
     $('#hello2').textContent = asks[Math.floor(Math.random() * asks.length)];
-    $('#topName').textContent = me.name;
+    $('#topName').replaceChildren(meChip());
     if (!matchMedia('(pointer: coarse)').matches) $('#q').focus();
   }
   updateIsland();
+  snowUpdate();
 }
 function runSearch() {
   const q = norm($('#q').value).trim(), box = $('#results');
@@ -1120,6 +1131,52 @@ async function withTransition(fn) {
   try { await ANIMS[SECTION_ANIM](fn); } catch { fn(); } finally { animBusy = false; }
 }
 
+// --- ник со ссылкой на свой профиль ---
+function meChip() {
+  if (!me) return null;
+  return h('a', { class: 'mechip', href: '/user/' + me.id, title: 'Мой профиль', onclick: e => { e.preventDefault(); showProfile(me.id); } },
+    me.avatar ? h('img', { src: `https://cdn.discordapp.com/avatars/${encodeURIComponent(me.id)}/${encodeURIComponent(me.avatar)}.png?size=64`, alt: '' }) : h('span', { class: 'mech-ph' }, (me.name || '?').slice(0, 1).toUpperCase()),
+    h('span', {}, me.name));
+}
+
+// --- снег на главном экране: можно включить и выключить кнопкой ❄ ---
+const snowCv = $('#snow'), sctx = snowCv.getContext('2d');
+let snowOn = (() => {
+  try { const v = localStorage.getItem('snow'); if (v) return v === 'on'; } catch {}
+  const d = new Date(), m = d.getMonth();   // по умолчанию снег идёт с декабря до 20 января
+  return !matchMedia('(prefers-reduced-motion: reduce)').matches && (m === 11 || (m === 0 && d.getDate() <= 20));
+})();
+let flakes = [], snowRaf = 0, snowLast = 0;
+const onMain = () => /\b(home|landing)\b/.test(document.body.className);
+function mkFlake(anywhere) { return { x: Math.random() * innerWidth, y: anywhere ? Math.random() * innerHeight : -10, r: 0.8 + Math.random() * 2.2, v: 0.4 + Math.random() * 1.1, sw: Math.random() * 6.28, sa: 0.3 + Math.random() * 0.9, a: 0.35 + Math.random() * 0.55 }; }
+function snowResize() {
+  const dpr = Math.min(devicePixelRatio || 1, 1.5);
+  snowCv.width = innerWidth * dpr; snowCv.height = innerHeight * dpr; sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  flakes = Array.from({ length: Math.round(Math.min(160, Math.max(50, innerWidth / 9))) }, () => mkFlake(true));
+}
+function snowTick(now) {
+  snowRaf = requestAnimationFrame(snowTick);
+  if (now - snowLast < 33) return;
+  snowLast = now;
+  sctx.clearRect(0, 0, innerWidth, innerHeight); sctx.fillStyle = '#fff';
+  for (const f of flakes) {
+    f.y += f.v; f.sw += 0.02; f.x += Math.sin(f.sw) * f.sa;
+    if (f.y > innerHeight + 5) Object.assign(f, mkFlake(false));
+    sctx.globalAlpha = f.a; sctx.beginPath(); sctx.arc(f.x, f.y, f.r, 0, 6.283); sctx.fill();
+  }
+  sctx.globalAlpha = 1;
+}
+function snowUpdate() {
+  const show = snowOn && onMain();
+  snowCv.style.display = show ? 'block' : 'none';
+  if (show && !snowRaf) { snowResize(); snowRaf = requestAnimationFrame(snowTick); }
+  if (!show && snowRaf) { cancelAnimationFrame(snowRaf); snowRaf = 0; }
+  const b = $('#snowbtn');
+  b.style.display = onMain() ? 'block' : 'none'; b.classList.toggle('on', snowOn); b.title = snowOn ? 'Выключить снег' : 'Включить снег';
+}
+$('#snowbtn').addEventListener('click', () => { snowOn = !snowOn; try { localStorage.setItem('snow', snowOn ? 'on' : 'off'); } catch {} snowUpdate(); });
+addEventListener('resize', () => { if (snowRaf) snowResize(); });
+
 // --- профили участников ---
 let pfData = null, pfStill = null, pfAll = false, pfKind = 'all', pfSort = 'my', pfDrawer = false, pfMembers = false, pfSaveT = 0;
 const PF_BLOCKS = [['about', 'О себе'], ['favs', 'Любимые'], ['dist', 'Распределение оценок'], ['taste', 'Вкус'], ['hot', 'Горячие мнения'], ['badges', 'Значки'], ['feed', 'Активность'], ['ratings', 'Оценки'], ['lists', 'Списки']];
@@ -1477,7 +1534,7 @@ function renderPerson(d) {
   const meta = [dept, d.birthday ? 'род. ' + new Date(d.birthday).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' }) : '', d.place].filter(Boolean).join(' · ');
   const other = d.others.acted.length || d.others.directed.length;
   $('#filmBody').replaceChildren(
-    h('div', { class: 'fp-top' }, h('button', { class: 'fp-back', onclick: leaveFilm }, '← Назад')),
+    h('div', { class: 'fp-top' }, h('button', { class: 'fp-back', onclick: leaveFilm }, '← Назад'), meChip()),
     h('div', { class: 'fp-hero' },
       d.photo ? h('img', { class: 'fp-poster', src: 'https://image.tmdb.org/t/p/w342' + d.photo, alt: '' }) : h('div', { class: 'fp-poster' }),
       h('div', {}, h('h1', {}, d.name), h('div', { class: 'fp-orig' }, meta), d.bio ? h('p', { class: 'fp-desc' }, d.bio + (d.bio.length >= 900 ? '…' : '')) : null)),
@@ -1567,7 +1624,6 @@ addEventListener('popstate', () => {
   $('#site').textContent = '🎬 ' + SITE;
   $('#heroTitle').textContent = '🎬 ' + SITE;
   $('#guest').addEventListener('click', () => goSection('movie'));
-  $('#topName').addEventListener('click', () => { if (me) showProfile(me.id); });
   const err = new URLSearchParams(location.search).get('error');
   if (err === 'notmember') say('Оценивать могут только участники нашего сервера Discord. Вступите на сервер и войдите снова.');
   else if (err === 'login') say('Не удалось войти через Discord. Попробуйте ещё раз.');
